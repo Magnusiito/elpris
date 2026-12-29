@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Elpris</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1b1c3a;color:#fff;
+    font-family:"Segoe UI",Roboto,system-ui,sans-serif}
+  #app{display:flex;height:100%;box-sizing:border-box;padding:.7em 1em;gap:1.2em}
+  #info{flex:0 0 auto;min-width:22%;white-space:nowrap;display:flex;flex-direction:column;justify-content:space-between;color:#d9daea}
+  #info b{color:#fff;font-weight:600}
+  .big{font-size:2.9em;font-weight:600;color:#fff;line-height:1.1}
+  .unit{font-size:1.2em;margin-left:.3em}
+  .vader{display:flex;align-items:center;gap:.6em}
+  .vader svg{width:3em;height:3em}
+  .vader .big{font-size:2.4em}
+  #right{flex:1;min-width:0;display:flex;flex-direction:column}
+  #chart{flex:1;min-height:0}
+  #chart svg{display:block;width:100%;height:100%}
+  #foot{font-size:.85em;color:#b9bbd2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #foot a{color:inherit}
+  text{fill:#e6e7f2}
+  @media (max-width:640px){
+    #app{flex-direction:column;gap:.4em}
+    #info{flex:none}
+    #info .extra{display:none}
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="info">Hämtar elpriser…</div>
+  <div id="right"><div id="chart"></div><div id="foot"></div></div>
+</div>
+<script>
+/* Inställningar. Allt kan ändras i adressen, t.ex.
+   index.html?zon=SE3&lat=59.33&lon=18.07&moms=1&paslag=0.08&kwp=8&tariff=7-20 */
+var q = new URLSearchParams(location.search);
+function num(k, d){ var v = parseFloat(q.get(k)); return isFinite(v) ? v : d; }
+var C = {
+  zon: /^SE[1-4]$/.test(q.get('zon')) ? q.get('zon') : 'SE4',
+  lat: num('lat', 56.10), lon: num('lon', 13.91),   // Vinslöv
+  moms: q.get('moms') === '1',      // 1 = lägg på 25 % moms
+  paslag: num('paslag', 0),         // kr/kWh, läggs på före moms
+  gron: num('gron', 0.75),          // under detta: grön
+  rod: num('rod', 0.90),            // från detta: röd
+  timmar: Math.max(1, Math.min(12, Math.round(num('timmar', 3)))), // längd på billigaste perioden
+  kwp: num('kwp', 0),               // solcellernas toppeffekt, 0 = ingen solkurva
+  tariff: /^(\d+)-(\d+)$/.exec(q.get('tariff') || '') // effekttariff vardagar, t.ex. 7-20
+};
+if (q.get('bg') === 'transparent')
+  document.documentElement.style.background = document.body.style.background = 'transparent';
+
+var prices = {}, weather = null, picked = null, pickTimer, lastError = '';
+var DAG = ['sön','mån','tis','ons','tor','fre','lör'];
+var MAN = ['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'];
+
+function p2(n){ return (n < 10 ? '0' : '') + n; }
+function kr(v, d){ return v.toFixed(d === undefined ? 2 : d).replace('.', ','); }
+function nowSE(){ // svensk tid oavsett surfplattans tidszon
+  var s = new Date().toLocaleString('sv-SE', {timeZone:'Europe/Stockholm'});
+  return {date: s.slice(0,10), hour: +s.slice(11,13)};
+}
+function addDay(d, n){
+  var t = new Date(d + 'T12:00:00Z'); t.setUTCDate(t.getUTCDate() + n);
+  return t.toISOString().slice(0,10);
+}
+function dayName(d){
+  var t = new Date(d + 'T12:00:00Z');
+  return DAG[t.getUTCDay()] + ' ' + t.getUTCDate() + ' ' + MAN[t.getUTCMonth()];
+}
+
+/* API:et ger ett pris per kvart; räkna om till timmedel. */
+function loadDay(d){
+  return fetch('https://www.elprisetjustnu.se/api/v1/prices/' + d.slice(0,4) + '/' + d.slice(5) + '_' + C.zon + '.json')
+    .then(function(r){
+      if (r.status === 404) return null;            // ej publicerat än
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function(rows){
+      if (!rows) return;
+      var sum = [], cnt = [], out = [];
+      rows.forEach(function(x){
+        var h = +x.time_start.slice(11,13);
+        sum[h] = (sum[h] || 0) + x.SEK_per_kWh; cnt[h] = (cnt[h] || 0) + 1;
+      });
+      for (var h = 0; h < 24; h++)
+        out[h] = cnt[h] ? (sum[h] / cnt[h] + C.paslag) * (C.moms ? 1.25 : 1) : null;
+      prices[d] = out;
+    });
+}
+function loadPrices(){
+  var t = nowSE().date, m = addDay(t, 1), jobs = [];
+  Object.keys(prices).forEach(function(d){ if (d < t) delete prices[d]; });
+  if (!prices[t]) jobs.push(loadDay(t));
+  if (!prices[m] && nowSE().hour >= 13) jobs.push(loadDay(m).catch(function(){}));
+  return Promise.all(jobs).then(function(){ lastError = ''; })
+    .catch(function(e){ lastError = 'Kunde inte hämta elpriser (' + e.message + ')'; }).then(draw);
+}
+function loadWeather(){
+  return fetch('https://api.open-meteo.com/v1/forecast?latitude=' + C.lat + '&longitude=' + C.lon +
+    '&hourly=temperature_2m,precipitation,weather_code,is_day,shortwave_radiation' +
+    '&current=temperature_2m,weather_code,wind_speed_10m,is_day&daily=sunrise,sunset' +
+    '&wind_speed_unit=ms&timezone=Europe%2FStockholm&forecast_days=2')
+    .then(function(r){ if (!r.ok) throw 0; return r.json(); })
+    .then(function(j){ weather = j; draw(); }).catch(function(){});
+}
+
+function wText(c){
+  if (c === 0) return 'Klart'; if (c <= 2) return 'Halvklart'; if (c === 3) return 'Mulet';
+  if (c <= 48) return 'Dimma'; if (c <= 57) return 'Duggregn'; if (c <= 67) return 'Regn';
+  if (c <= 77) return 'Snö'; if (c <= 82) return 'Skurar'; if (c <= 86) return 'Snöbyar'; return 'Åska';
+}
+/* Ikon ritad i en ruta 24x24 */
+function icon(c, day){
+  var orb = function(x, y, r){ return '<circle cx="'+x+'" cy="'+y+'" r="'+r+'" fill="'+(day ? '#ffd34d' : '#c9cdea')+'"/>'; };
+  var cloud = '<path d="M6.5 17a4 4 0 0 1-.4-8A5.8 5.8 0 0 1 17 8.700a4.200 4.200 0 0 1 .5 8.300z" fill="#e8eaf4"/>';
+  if (c === 0) return orb(12, 12, 6);
+  if (c <= 2) return orb(16.5, 7.5, 4.5) + cloud;
+  var s = cloud;
+  if (c === 45 || c === 48) s += '<path d="M5 20h14M7 23h10" stroke="#b9bbd2" stroke-width="1.500"/>';
+  else if ((c >= 71 && c <= 77) || c === 85 || c === 86)
+    s += '<g fill="#fff"><circle cx="8" cy="20.500" r="1.200"/><circle cx="12" cy="22.500" r="1.200"/><circle cx="16" cy="20.500" r="1.200"/></g>';
+  else if (c >= 95) s += '<path d="M13 16l-3 4h3l-2 4" stroke="#ffd34d" stroke-width="1.600" fill="none"/>';
+  else if (c >= 51) s += '<path d="M9 18.500l-1.500 4M13 18.500l-1.500 4M17 18.500l-1.500 4" stroke="#6fb1ff" stroke-width="1.500"/>';
+  return s;
+}
+function color(v){ return v < C.gron ? '#45b97c' : v < C.rod ? '#e2a93b' : '#e5634a'; }
+
+function draw(){
+  document.body.style.fontSize = Math.max(10, Math.min(22, innerHeight / 330 * 17)) + 'px';
+  var n = nowSE(), today = n.date, tom = addDay(today, 1), info = document.getElementById('info');
+  if (!prices[today]) { info.textContent = lastError || 'Hämtar elpriser…'; return; }
+
+  var P = prices[today].concat(prices[tom] || []);
+  var N = P.length, i, j;
+
+  /* Billigaste sammanhängande perioden från och med nu */
+  var best = -1, bestAvg = Infinity;
+  for (i = n.hour; i + C.timmar <= N; i++) {
+    var s = 0, ok = true;
+    for (j = i; j < i + C.timmar; j++) { if (P[j] === null) ok = false; else s += P[j]; }
+    if (ok && s / C.timmar < bestAvg) { bestAvg = s / C.timmar; best = i; }
+  }
+
+  /* Väder, matchat på klockslag */
+  var W = [];
+  if (weather) weather.hourly.time.forEach(function(t, k){
+    var off = t.slice(0,10) === today ? 0 : t.slice(0,10) === tom ? 24 : -1;
+    if (off < 0) return;
+    var H = weather.hourly;
+    W[off + +t.slice(11,13)] = {t:H.temperature_2m[k], r:H.precipitation[k], c:H.weather_code[k], d:H.is_day[k],
+      s:H.shortwave_radiation[k] / 1000 * C.kwp * 0.85}; // grov uppskattning, kWh per timme
+  });
+
+  /* Vänster ruta */
+  var lo = null, hi = null;
+  prices[today].forEach(function(v, h){
+    if (v === null) return;
+    if (lo === null || v < prices[today][lo]) lo = h;
+    if (hi === null || v > prices[today][hi]) hi = h;
+  });
+  var html = '<div>Elpris nu, kl. ' + p2(n.hour) + ' till ' + p2((n.hour + 1) % 24) + '</div>' +
+    '<div><span class="big">' + (P[n.hour] === null ? '–' : kr(P[n.hour])) + '</span><span class="unit">kr/kWh</span></div>' +
+    '<div>Lägst <b>' + kr(P[lo]) + '</b> kl. ' + p2(lo) + '<br>Högst <b>' + kr(P[hi]) + '</b> kl. ' + p2(hi) + '</div>';
+  if (weather) { var c = weather.current;
+    html += '<div class="vader extra"><svg viewBox="0 0 24 24">' + icon(c.weather_code, c.is_day) + '</svg><span class="big">' +
+      Math.round(c.temperature_2m) + '°</span><span>' + wText(c.weather_code) + '<br>' + Math.round(c.wind_speed_10m) + ' m/s</span></div>';
+  }
+  html += '<div class="extra">';
+  if (best >= 0) html += 'Billigast <b>kl. ' + p2(best % 24) + ' till ' + p2((best + C.timmar) % 24) + '</b>' +
+    (best >= 24 ? ' i morgon' : ' idag') + ', ' + kr(bestAvg) + ' kr';
+  if (C.kwp && W.length) {
+    var sol = function(a){ var x = 0; for (var k = a; k < a + 24; k++) if (W[k]) x += W[k].s; return kr(x, 1); };
+    html += '<br>Solel idag <b>' + sol(0) + ' kWh</b>, i morgon <b>' + sol(24) + '</b>';
+  }
+  info.innerHTML = html + '</div>';
+
+  /* Graf */
+  var box = document.getElementById('chart'), w = box.clientWidth, h = box.clientHeight;
+  if (w < 50 || h < 50) return;
+  var f = Math.max(9, Math.min(16, h / 19)), L = f * 2.4, R = 4;
+  var top = f * 8, bot = h - f * 1.7, bw = (w - L - R) / N, g = '';
+  var vals = P.filter(function(v){ return v !== null; });
+  var max = Math.max.apply(null, vals.concat(0.1)), min = Math.min.apply(null, vals.concat(0));
+  var step = [0.05,0.1,0.2,0.5,1,2,5,10].filter(function(x){ return (max - min) / x <= 4; })[0] || 20;
+  var y1 = Math.ceil(max / step - 1e-9) * step, y0 = Math.floor(min / step + 1e-9) * step;
+  var X = function(i){ return L + i * bw; };
+  var Y = function(v){ return bot - (v - y0) / (y1 - y0) * (bot - top); };
+  var T = function(x, y, s, a, o){ return '<text x="'+x+'" y="'+y+'" font-size="'+f+'" text-anchor="'+(a||'middle')+'" '+(o||'')+'>'+s+'</text>'; };
+
+  /* Dagsljus */
+  if (weather) weather.daily.time.forEach(function(d, k){
+    var off = d === today ? 0 : d === tom ? 24 : -1; if (off < 0 || off >= N) return;
+    var hm = function(s){ return +s.slice(11,13) + s.slice(14,16) / 60; };
+    var a = X(off + hm(weather.daily.sunrise[k])), b = X(off + hm(weather.daily.sunset[k]));
+    g += '<rect x="'+a+'" y="'+f*1.6+'" width="'+(b-a)+'" height="'+(bot-f*1.6)+'" fill="#fff" opacity=".07"/>';
+  });
+  /* Rutnät */
+  for (var v = y0; v <= y1 + 1e-9; v += step)
+    g += '<path d="M'+L+' '+Y(v)+'H'+(w-R)+'" stroke="#fff" stroke-opacity=".22"/>' +
+      T(L - f * .5, Y(v) + f * .35, String(+v.toFixed(2)).replace('.', ','), 'end');
+
+  /* Rubriker */
+  [[0, 'Idag ', today], [24, 'Imorgon ', tom]].forEach(function(z){
+    if (z[0] >= N) return;
+    var ts = W.slice(z[0], z[0] + 24).filter(Boolean).map(function(x){ return x.t; });
+    g += T(X(z[0]) + (z[0] ? f * .5 : 0), f, z[1] + dayName(z[2]) +
+      (ts.length ? '  ·  ' + Math.round(Math.min.apply(null, ts)) + ' till ' + Math.round(Math.max.apply(null, ts)) + '°' : ''), 'start');
+  });
+  if (N > 24) g += '<path d="M'+X(24)+' 0V'+bot+'" stroke="#fff" stroke-dasharray="3 4" stroke-opacity=".8"/>';
+
+  /* Staplar, väder, tidsaxel */
+  var every = bw * 3 < f * 2.2 ? 6 : 3, gap = Math.min(2, bw * .15);
+  for (i = 0; i < N; i++) {
+    var x = X(i), past = i < n.hour;
+    if (P[i] !== null) {
+      var a = Y(Math.max(P[i], 0)), hgt = Math.max(1.5, Y(Math.min(P[i], 0)) - a);
+      g += '<rect x="'+(x+gap)+'" y="'+a+'" width="'+(bw-2*gap)+'" height="'+hgt+'" rx="'+Math.min(3, hgt/2)+'" fill="'+color(P[i])+'"'+
+        (past ? ' opacity=".5"' : '')+(i === n.hour ? ' stroke="#fff" stroke-width="2.5"' : '')+'/>';
+    }
+    if (i % every === 0) {
+      g += T(x + bw / 2, h - f * .3, p2(i % 24));
+      if (W[i]) g += '<g transform="translate('+(x+bw/2-f*.8)+' '+f*1.6+') scale('+f*1.6/24+')">'+icon(W[i].c, W[i].d)+'</g>' +
+        T(x + bw / 2, f * 4.5, Math.round(W[i].t) + '°');
+    }
+    if (W[i] && W[i].r > 0) g += '<rect x="'+(x+gap)+'" y="'+f*5+'" width="'+(bw-2*gap)+'" height="'+
+      Math.min(f, Math.max(2.5, W[i].r * f * .4))+'" fill="#6fb1ff"'+(past ? ' opacity=".5"' : '')+'/>';
+    if (C.tariff) {
+      var wd = new Date((i < 24 ? today : tom) + 'T12:00:00Z').getUTCDay();
+      if (wd > 0 && wd < 6 && i % 24 >= +C.tariff[1] && i % 24 < +C.tariff[2])
+        g += '<rect x="'+x+'" y="'+(bot+1)+'" width="'+(bw+.5)+'" height="3.5" fill="#b48cff"/>';
+    }
+  }
+  if (best >= 0) {
+    var m = Math.max.apply(null, P.slice(best, best + C.timmar).concat(0));
+    var by = Math.min(Y(m) - 5, bot - f);
+    g += '<rect x="'+X(best)+'" y="'+by+'" width="'+bw*C.timmar+'" height="'+(Y(0)-by)+'" rx="4" fill="none" stroke="#fff" stroke-width="1.8" stroke-dasharray="4 3"/>';
+  }
+  /* Solkurva: egen skala, full höjd = toppeffekten */
+  if (C.kwp) {
+    var pts = '';
+    for (i = 0; i < N; i++) if (W[i]) {
+      if (W[i].s > 0.005) pts += (pts && W[i-1] && W[i-1].s > 0.005 ? 'L' : 'M') + (X(i) + bw/2) + ' ' + (Y(0) - W[i].s / C.kwp * (Y(0) - top));
+    }
+    if (pts) g += '<path d="'+pts+'" fill="none" stroke="#1b1c3a" stroke-width="5"/><path d="'+pts+'" fill="none" stroke="#ffe95c" stroke-width="2.5"/>';
+  }
+  /* Etikett: vald stapel (tryck/hovra), annars nu */
+  var e = picked !== null && picked < N ? picked : n.hour;
+  if (P[e] !== null) {
+    var txt = (e === n.hour ? '' : 'kl. ' + p2(e % 24) + ': ') + kr(P[e]);
+    var half = txt.length * f * .3;
+    g += T(Math.max(L + half, Math.min(w - R - half, X(e) + bw / 2)), Y(Math.max(P[e], 0)) - f * .5, txt, 'middle',
+      'font-weight="600" style="fill:#fff;paint-order:stroke;stroke:#1b1c3a;stroke-width:4px"');
+  }
+  box.innerHTML = '<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="Elpris per timme idag och imorgon">' + g + '</svg>';
+  box.onpointermove = box.onpointerdown = function(ev){
+    var k = Math.floor((ev.clientX - box.getBoundingClientRect().left - L) / bw);
+    k = k >= 0 && k < N ? k : null;
+    clearTimeout(pickTimer); pickTimer = setTimeout(function(){ picked = null; draw(); }, 5000);
+    if (k !== picked) { picked = k; draw(); }
+  };
+  document.getElementById('foot').innerHTML = 'Elpris ' + C.zon + (C.moms ? ' inkl. moms' : ' exkl. moms') +
+    (C.tariff ? ' · lila linje: effekttariff' : '') + ' · blått: regn' + (C.kwp ? ' · gul kurva: sol' : '') +
+    ' · Spotpris <a href="https://www.elprisetjustnu.se" target="_blank" rel="noopener">elprisetjustnu.se</a>' +
+    ' · Väder <a href="https://open-meteo.com" target="_blank" rel="noopener">Open-Meteo</a>';
+}
+
+loadPrices(); loadWeather();
+setInterval(draw, 60000);           // flyttar "nu"-markeringen
+setInterval(loadPrices, 600000);    // hämtar bara det som saknas
+setInterval(loadWeather, 1800000);
+addEventListener('resize', draw);
+</script>
+</body>
+</html>
