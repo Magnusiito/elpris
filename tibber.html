@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<!-- Sidan får bara prata med dessa två adresser, så att token inte kan skickas någon annanstans -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://api.tibber.com https://www.elprisetjustnu.se">
+<title>Elpris per kvart</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1b1c3a;color:#e6e7f2;
+    font-family:"Segoe UI",Roboto,system-ui,sans-serif}
+  #chart{position:absolute;top:8px;right:12px;bottom:8px;left:12px}
+  #chart svg{display:block}
+  text{fill:#e6e7f2}
+</style>
+</head>
+<body>
+<div id="chart">Hämtar elpriser…</div>
+<script>
+/* Token skrivs ALDRIG in i den här filen. Den läggs efter # i adressen:
+     tibber.html#token=DIN_TOKEN
+   Det som står efter # skickas inte till webbservern.
+   Inställningar före #, t.ex. tibber.html?timmar=2&gron=1.2&rod=1.8#token=... */
+var q = new URLSearchParams(location.search);
+var token = (new URLSearchParams(location.hash.slice(1)).get('token') || '').trim();
+function num(k, d){ var v = parseFloat(q.get(k)); return isFinite(v) ? v : d; }
+var C = {
+  timmar: Math.max(0, Math.min(12, num('timmar', 3))), // billigaste perioden, 0 = visa inte
+  gron: num('gron', null), rod: num('rod', null),      // prisgränser i kr; utan dem jämförs med snittet
+  hem: Math.max(1, Math.round(num('hem', 1)))          // vilket hem, om kontot har flera
+};
+if (q.get('bg') === 'transparent')
+  document.documentElement.style.background = document.body.style.background = 'transparent';
+
+var prices = {}, picked = null, pickTimer, lastError = '', box = document.getElementById('chart');
+var DAG = ['sön','mån','tis','ons','tor','fre','lör'];
+var MAN = ['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'];
+
+function p2(n){ return (n < 10 ? '0' : '') + n; }
+function kr(v){ return v.toFixed(2).replace('.', ','); }
+function clock(i){ i = i % 96; return p2(Math.floor(i / 4)) + ':' + p2(i % 4 * 15); }
+function nowSE(){
+  var s = new Date().toLocaleString('sv-SE', {timeZone:'Europe/Stockholm'});
+  return {date: s.slice(0,10), hour: +s.slice(11,13), i: +s.slice(11,13) * 4 + Math.floor(+s.slice(14,16) / 15)};
+}
+function addDay(d, n){
+  var t = new Date(d + 'T12:00:00Z'); t.setUTCDate(t.getUTCDate() + n);
+  return t.toISOString().slice(0,10);
+}
+function dayName(d){
+  var t = new Date(d + 'T12:00:00Z');
+  return DAG[t.getUTCDay()] + ' ' + t.getUTCDate() + ' ' + MAN[t.getUTCMonth()];
+}
+function store(rows){ // rows: [{t: '2026-12-29T00:15:00…', v: kr}]
+  rows.forEach(function(r){
+    var d = r.t.slice(0,10);
+    if (!prices[d]) { prices[d] = []; for (var k = 0; k < 96; k++) prices[d][k] = null; }
+    prices[d][+r.t.slice(11,13) * 4 + Math.floor(+r.t.slice(14,16) / 15)] = r.v;
+  });
+}
+
+function loadTibber(){
+  var P = '{ total startsAt }';
+  return fetch('https://api.tibber.com/v1-beta/gql', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token},
+    body: JSON.stringify({query: '{ viewer { homes { currentSubscription { priceInfo(resolution: QUARTER_HOURLY) { today ' + P + ' tomorrow ' + P + ' } } } } }'})
+  }).then(function(r){
+    if (r.status === 401 || r.status === 403) throw new Error('Tibber godkänner inte token');
+    return r.json().catch(function(){ throw new Error('Tibber svarade med fel ' + r.status); });
+  }).then(function(j){
+    if (j.errors || !j.data) {
+      var m = j.errors && j.errors[0] || {}, code = m.extensions && m.extensions.code || '';
+      throw new Error(/UNAUTH/i.test(code + m.message) ? 'Tibber godkänner inte token' : 'Tibber: ' + (m.message || 'okänt fel'));
+    }
+    var homes = j.data.viewer.homes.filter(function(h){ return h.currentSubscription && h.currentSubscription.priceInfo; });
+    var h = homes[C.hem - 1];
+    if (!h) throw new Error('Hittar inget hem med aktivt Tibber-avtal');
+    var pi = h.currentSubscription.priceInfo;
+    store((pi.today || []).concat(pi.tomorrow || []).map(function(x){ return {t: x.startsAt, v: x.total}; }));
+  });
+}
+/* Utan token visas ett tydligt märkt exempel med spotpris för SE4 */
+function loadExample(d){
+  return fetch('https://www.elprisetjustnu.se/api/v1/prices/' + d.slice(0,4) + '/' + d.slice(5) + '_SE4.json')
+    .then(function(r){ if (r.status === 404) return []; if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(function(a){ store(a.map(function(x){ return {t: x.time_start, v: x.SEK_per_kWh}; })); });
+}
+function load(){
+  var n = nowSE(), tom = addDay(n.date, 1);
+  Object.keys(prices).forEach(function(d){ if (d < n.date) delete prices[d]; });
+  if (prices[n.date] && (prices[tom] || n.hour < 13)) return draw(); // inget nytt att hämta
+  var job = token ? loadTibber() : Promise.all([loadExample(n.date), loadExample(tom)]);
+  return job.then(function(){ lastError = ''; }).catch(function(e){ lastError = e.message; }).then(draw);
+}
+
+function draw(){
+  var n = nowSE(), today = n.date, tom = addDay(today, 1);
+  if (!prices[today]) { box.textContent = lastError || 'Hämtar elpriser…'; return; }
+  var P = prices[today].concat(prices[tom] || []), N = P.length, i, j, g = '';
+  var vals = P.filter(function(v){ return v !== null; });
+  var avg = vals.reduce(function(a, b){ return a + b; }, 0) / vals.length;
+  var lim1 = C.gron !== null ? C.gron : avg * 0.9, lim2 = C.rod !== null ? C.rod : avg * 1.15;
+  var color = function(v){ return v < lim1 ? '#45b97c' : v < lim2 ? '#e2a93b' : '#e5634a'; };
+
+  /* Billigaste sammanhängande perioden från och med nu */
+  var len = Math.round(C.timmar * 4), best = -1, bestSum = Infinity;
+  if (len) for (i = n.i; i + len <= N; i++) {
+    var s = 0;
+    for (j = i; j < i + len; j++) s += P[j] === null ? Infinity : P[j];
+    if (s < bestSum) { bestSum = s; best = i; }
+  }
+
+  var w = box.clientWidth, h = box.clientHeight;
+  if (w < 50 || h < 50) return;
+  var f = Math.max(10, Math.min(20, h / 17, w / 32)), L = f * 2.6, R = 2;
+  var top = f * 3.4, bot = h - f * (token ? 1.7 : 3), bw = (w - L - R) / N;
+  var max = Math.max.apply(null, vals.concat(0.1)), min = Math.min.apply(null, vals.concat(0));
+  var step = [0.05,0.1,0.2,0.5,1,2,5,10].filter(function(x){ return (max - min) / x <= 5; })[0] || 20;
+  var y1 = Math.ceil(max / step - 1e-9) * step, y0 = Math.floor(min / step + 1e-9) * step;
+  var X = function(i){ return L + i * bw; };
+  var Y = function(v){ return bot - (v - y0) / (y1 - y0) * (bot - top); };
+  var T = function(x, y, s, a, o){ return '<text x="'+x+'" y="'+y+'" font-size="'+f+'" text-anchor="'+(a||'middle')+'" '+(o||'')+'>'+s+'</text>'; };
+
+  for (var v = y0; v <= y1 + 1e-9; v += step)
+    g += '<path d="M'+L+' '+Y(v)+'H'+(w-R)+'" stroke="#fff" stroke-opacity=".2"/>' +
+      T(L - f * .5, Y(v) + f * .35, String(+v.toFixed(2)).replace('.', ','), 'end');
+  g += T(X(0), f, 'Idag ' + dayName(today), 'start');
+  if (N > 96) g += T(X(96) + f * .5, f, 'Imorgon ' + dayName(tom), 'start') +
+    '<path d="M'+X(96)+' 0V'+bot+'" stroke="#fff" stroke-dasharray="3 4" stroke-opacity=".8"/>';
+  if (w > f * 45 || N === 96) g += T(w - R, f, 'kr/kWh', 'end');
+
+  var gap = bw > 4 ? .75 : bw > 2.5 ? .35 : 0;
+  for (i = 0; i < N; i++) if (P[i] !== null) {
+    var a = Y(Math.max(P[i], 0)), hgt = Math.max(1.5, Y(Math.min(P[i], 0)) - a);
+    g += '<rect x="'+(X(i)+gap)+'" y="'+a+'" width="'+(bw-2*gap)+'" height="'+hgt+'" fill="'+color(P[i])+'"'+
+      (bw > 5 ? ' rx="1.5"' : '')+(i < n.i ? ' opacity=".45"' : '')+'/>';
+  }
+  var every = [2,3,6,12].filter(function(x){ return bw * 4 * x > f * 2.2; })[0] || 12;
+  for (i = 0; i < N / 4; i += every) g += T(Math.max(X(i * 4), L + f * .55), bot + f * 1.4, p2(i % 24));
+
+  if (best >= 0) {
+    var by = Math.min(Y(Math.max.apply(null, P.slice(best, best + len).concat(0))) - 5, bot - f);
+    g += '<rect x="'+X(best)+'" y="'+by+'" width="'+bw*len+'" height="'+(Y(0)-by)+'" rx="4" fill="none" stroke="#fff" stroke-width="1.8" stroke-dasharray="4 3"/>';
+  }
+  /* Nu-stapeln, och etikett för nu eller den stapel man trycker på */
+  var mark = function(i){
+    var a = Y(Math.max(P[i], 0)), ww = Math.max(bw, 5);
+    return '<rect x="'+(X(i)+bw/2-ww/2)+'" y="'+a+'" width="'+ww+'" height="'+Math.max(2, Y(Math.min(P[i], 0))-a)+
+      '" rx="2" fill="'+color(P[i])+'" stroke="#fff" stroke-width="2"/>';
+  };
+  if (P[n.i] !== null) g += mark(n.i);
+  var e = picked !== null && picked < N && P[picked] !== null ? picked : n.i;
+  if (P[e] !== null) {
+    if (e !== n.i) g += mark(e);
+    var fs = f * 1.35, txt = (e === n.i ? 'Nu ' : clock(e) + '–' + clock(e + 1) + '  ') + kr(P[e]), half = txt.length * fs * .28;
+    var cx = Math.max(L + half, Math.min(w - R - half, X(e) + bw / 2)), r = Math.ceil(half / bw), c = Math.floor((cx - L) / bw);
+    var peak = Math.max.apply(null, P.slice(Math.max(0, c - r), c + r + 1).concat(0)); // ovanför grannstaplarna
+    g += '<text x="'+cx+'" y="'+(Y(peak) - f * .6)+
+      '" font-size="'+fs+'" text-anchor="middle" font-weight="600" style="fill:#fff;paint-order:stroke;stroke:#1b1c3a;stroke-width:5px">'+txt+'</text>';
+  }
+  if (!token) g += T(L, h - f * .2, 'EXEMPEL: spotpris SE4 exkl. moms från elprisetjustnu.se, inte Tibber', 'start');
+  box.innerHTML = '<svg width="'+w+'" height="'+h+'" role="img" aria-label="Elpris per kvart idag och imorgon">' + g + '</svg>';
+  box.onpointermove = box.onpointerdown = function(ev){
+    var k = Math.floor((ev.clientX - box.getBoundingClientRect().left - L) / bw);
+    k = k >= 0 && k < N ? k : null;
+    clearTimeout(pickTimer); pickTimer = setTimeout(function(){ picked = null; draw(); }, 5000);
+    if (k !== picked) { picked = k; draw(); }
+  };
+}
+
+load();
+setInterval(draw, 30000);
+setInterval(load, 600000 + Math.random() * 120000); // hämtar bara när något saknas
+addEventListener('resize', draw);
+addEventListener('hashchange', function(){ location.reload(); });
+</script>
+</body>
+</html>
