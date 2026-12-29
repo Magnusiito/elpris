@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://sholiday.faboul.se">
+<title>Klocka och namnsdag</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1b1c3a;color:#d9daea;
+    font-family:"Segoe UI",Roboto,system-ui,sans-serif}
+  #app{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}
+  #tid{font-size:4.6em;font-weight:300;line-height:1.05;color:#fff;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .sek #tid{font-size:3.7em}
+  #datum{font-size:1.1em;line-height:1.5;color:#fff;white-space:nowrap}
+  #namn{line-height:1.45;padding:0 .5em}
+  #namn b{color:#fff;font-weight:600}
+  #dag{font-size:.9em;line-height:1.5;color:#ffb35c;padding:0 .5em}
+  #dag:empty{display:none}
+</style>
+</head>
+<body>
+<div id="app"><div id="tid"></div><div id="datum"></div><div id="namn"></div><div id="dag"></div></div>
+<script>
+/* Inställningar i adressen: klocka.html?sekunder=1  och  &bg=transparent */
+var q = new URLSearchParams(location.search), SEK = q.get('sekunder') === '1';
+if (SEK) document.body.className = 'sek';
+if (q.get('bg') === 'transparent')
+  document.documentElement.style.background = document.body.style.background = 'transparent';
+var DAG = ['Söndag','Måndag','Tisdag','Onsdag','Torsdag','Fredag','Lördag'];
+var MAN = ['januari','februari','mars','april','maj','juni','juli','augusti','september','oktober','november','december'];
+var days = {}, busy = false, retryAt = 0;
+function el(id){ return document.getElementById(id); }
+function set(id, s){ var e = el(id); if (e.textContent !== s) e.textContent = s; }
+function utc(d){ return new Date(d + 'T12:00:00Z'); }
+function addDay(d, n){ var t = utc(d); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0,10); }
+function week(d){ // ISO-vecka: veckan tillhör det år där dess torsdag ligger
+  var t = utc(d); t.setUTCDate(t.getUTCDate() + 4 - (t.getUTCDay() || 7));
+  return Math.ceil(((t - Date.UTC(t.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7 - .0001 - .5 / 7);
+}
+function loadDay(d){
+  return fetch('https://sholiday.faboul.se/dagar/v2.1/' + d.replace(/-/g, '/'))
+    .then(function(r){ if (!r.ok) throw 0; return r.json(); })
+    .then(function(j){ if (j.dagar && j.dagar[0] && j.dagar[0].datum === d) days[d] = j.dagar[0]; });
+}
+/* Hämtar idag och i morgon, så att rätt namn finns direkt vid midnatt */
+function load(today){
+  var need = [today, addDay(today, 1)].filter(function(d){ return !days[d]; });
+  if (busy || !need.length || Date.now() < retryAt) return;
+  busy = true; retryAt = Date.now() + 300000; // vid fel: nytt försök efter fem minuter
+  Object.keys(days).forEach(function(d){ if (d < today) delete days[d]; });
+  Promise.all(need.map(function(d){ return loadDay(d).catch(function(){}); })).then(function(){ busy = false; tick(); });
+}
+function tick(){
+  var s = new Date().toLocaleString('sv-SE', {timeZone:'Europe/Stockholm'}), today = s.slice(0,10), t = utc(today);
+  set('tid', s.slice(11, SEK ? 19 : 16));
+  set('datum', DAG[t.getUTCDay()] + ' ' + t.getUTCDate() + ' ' + MAN[t.getUTCMonth()] + ' · vecka ' + week(today));
+  var d = days[today], n = el('namn'), key = d ? today : '';
+  if (n.dataset.d !== key) {
+    n.dataset.d = key; n.textContent = '';
+    if (d) {
+      if (d.namnsdag.length) {
+        n.appendChild(document.createTextNode('Namnsdag: '));
+        n.appendChild(document.createElement('b')).textContent = d.namnsdag.join(', ');
+      } else n.textContent = 'Ingen namnsdag idag';
+    }
+    var a = d && d.helgdag || '', f = d && d.flaggdag || '';
+    set('dag', a && f ? a + ' · flaggdag' : f ? 'Flaggdag: ' + f : a);
+    fit();
+  }
+  load(today);
+}
+function fit(){ // störst möjliga text som får plats i tilen
+  var app = el('app'), b = Math.max(8, Math.min(innerHeight / 8.6, innerWidth / 17));
+  document.body.style.fontSize = b + 'px';
+  for (var i = 0; i < 12 && b > 8 && (app.scrollHeight > innerHeight || app.scrollWidth > innerWidth); i++)
+    document.body.style.fontSize = (b *= .94) + 'px';
+}
+tick(); fit();
+setInterval(tick, 1000);
+addEventListener('resize', fit);
+</script>
+</body>
+</html>
