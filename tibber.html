@@ -28,6 +28,7 @@ function num(k, d){ var v = parseFloat(q.get(k)); return isFinite(v) ? v : d; }
 var C = {
   timmar: Math.max(0, Math.min(12, num('timmar', 3))), // billigaste perioden, 0 = visa inte
   gron: num('gron', null), rod: num('rod', null),      // prisgränser i kr; utan dem jämförs med snittet
+  spot: q.get('pris') === 'spot',                      // ?pris=spot: spotpris utan moms och påslag, annars totalpris
   hem: Math.max(1, Math.round(num('hem', 1)))          // vilket hem, om kontot har flera
 };
 if (q.get('bg') === 'transparent')
@@ -61,7 +62,7 @@ function store(rows){ // rows: [{t: '2026-12-29T00:15:00…', v: kr}]
 }
 
 function loadTibber(){
-  var P = '{ total startsAt }';
+  var P = '{ total energy startsAt }'; // energy = spotpris, total = inkl. påslag och moms
   return fetch('https://api.tibber.com/v1-beta/gql', {
     method: 'POST',
     headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token},
@@ -78,7 +79,7 @@ function loadTibber(){
     var h = homes[C.hem - 1];
     if (!h) throw new Error('Hittar inget hem med aktivt Tibber-avtal');
     var pi = h.currentSubscription.priceInfo;
-    store((pi.today || []).concat(pi.tomorrow || []).map(function(x){ return {t: x.startsAt, v: x.total}; }));
+    store((pi.today || []).concat(pi.tomorrow || []).map(function(x){ return {t: x.startsAt, v: C.spot ? x.energy : x.total}; }));
   });
 }
 /* Utan token visas ett tydligt märkt exempel med spotpris för SE4 */
@@ -129,7 +130,7 @@ function draw(){
   g += T(X(0), f, 'Idag ' + dayName(today), 'start');
   if (N > 96) g += T(X(96) + f * .5, f, 'Imorgon ' + dayName(tom), 'start') +
     '<path d="M'+X(96)+' 0V'+bot+'" stroke="#fff" stroke-dasharray="3 4" stroke-opacity=".8"/>';
-  if (w > f * 45 || N === 96) g += T(w - R, f, 'kr/kWh', 'end');
+  if (w > f * 45) g += T(w - R, f, (C.spot || !token ? 'Spotpris exkl. moms' : 'Totalpris inkl. moms') + ', kr/kWh', 'end');
 
   var gap = bw > 4 ? .75 : bw > 2.5 ? .35 : 0;
   for (i = 0; i < N; i++) if (P[i] !== null) {
