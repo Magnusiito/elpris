@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://api.open-meteo.com">
+<title>Väder timme för timme</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1b1c3a;color:#d9daea;
+    font-family:"Segoe UI",Roboto,system-ui,sans-serif}
+  #app{display:flex;height:100%;box-sizing:border-box;padding:.6em .8em;gap:1.2em}
+  #now{flex:none;display:flex;flex-direction:column;justify-content:space-between;white-space:nowrap}
+  #now b{color:#fff;font-weight:600}
+  .row{display:flex;align-items:center;gap:.5em}
+  .row svg{width:4.2em;height:4.2em}
+  .big{font-size:3.2em;font-weight:600;color:#fff;line-height:1}
+  .src{font-size:.8em;color:#b9bbd2}
+  .src a{color:inherit}
+  #chart{flex:1;min-width:0;min-height:0}
+  #chart svg{display:block}
+  text{fill:#e6e7f2}
+  .smal #app{flex-direction:column;gap:.3em}
+  .smal #now{flex-direction:row;align-items:center;justify-content:flex-start;gap:.8em}
+  .smal .row svg{width:2.6em;height:2.6em}
+  .smal .big{font-size:2em}
+  .smal .hide{display:none}
+</style>
+</head>
+<body>
+<div id="app"><div id="now">Hämtar väder…</div><div id="chart"></div></div>
+<script>
+/* Inställningar i adressen, t.ex. vader.html?timmar=36&lat=55.60&lon=13.00&ort=Malmö */
+var q = new URLSearchParams(location.search);
+function num(k, d){ var v = parseFloat(q.get(k)); return isFinite(v) ? v : d; }
+var C = {
+  lat: num('lat', 56.10), lon: num('lon', 13.91),
+  ort: (q.get('ort') || 'Vinslöv').slice(0, 30).replace(/[<>&"]/g, ''),
+  timmar: Math.max(6, Math.min(48, Math.round(num('timmar', 24))))
+};
+if (q.get('bg') === 'transparent')
+  document.documentElement.style.background = document.body.style.background = 'transparent';
+
+var data = null, fetched = 0, lastError = '';
+var DAG = ['Söndag','Måndag','Tisdag','Onsdag','Torsdag','Fredag','Lördag'];
+function kom(v){ return v.toFixed(1).replace('.', ','); }
+function grad(v){ var r = Math.round(v); return (r < 0 ? '−' + -r : r === 0 ? '0' : r) + '°'; }
+function isSnow(c){ return (c >= 71 && c <= 77) || c === 85 || c === 86; }
+function wText(c){
+  if (c === 0) return 'Klart'; if (c === 1) return 'Mest klart'; if (c === 2) return 'Halvklart'; if (c === 3) return 'Mulet';
+  if (c <= 48) return 'Dimma'; if (c <= 55) return 'Duggregn'; if (c <= 57) return 'Underkylt duggregn';
+  if (c === 61) return 'Lätt regn'; if (c === 63) return 'Regn'; if (c === 65) return 'Kraftigt regn'; if (c <= 67) return 'Underkylt regn';
+  if (c === 71) return 'Lätt snöfall'; if (c === 75) return 'Kraftigt snöfall'; if (c <= 77) return 'Snöfall';
+  if (c <= 82) return 'Regnskurar'; if (c <= 86) return 'Snöbyar'; return 'Åska';
+}
+/* Ikon i en ruta 24x24. Fler droppar = kraftigare regn. */
+function icon(c, day){
+  var sun = function(x, y, r){
+    if (!day) return '<path transform="translate('+x+' '+y+') scale('+r/6+')" d="M2-6A6 6 0 1 0 6 2 5 5 0 0 1 2-6z" fill="#cfd3f0"/>';
+    var s = '<circle cx="'+x+'" cy="'+y+'" r="'+r*.72+'" fill="#ffd34d"/>';
+    for (var a = 0; a < 8; a++) { var k = a * Math.PI / 4, cx = Math.cos(k), cy = Math.sin(k);
+      s += '<path d="M'+(x+cx*r*1.02)+' '+(y+cy*r*1.02)+'L'+(x+cx*r*1.4)+' '+(y+cy*r*1.4)+'" stroke="#ffd34d" stroke-width="1.3" stroke-linecap="round"/>'; }
+    return s;
+  };
+  var P = 'M6.500 15.500a3.800 3.800 0 0 1-.4-7.600A5.600 5.600 0 0 1 16.800 7.700a3.950 3.950 0 0 1 .4 7.800z';
+  var cloud = function(f){ return '<path d="'+P+'" fill="'+f+'"/>'; };
+  if (c === 0) return sun(12, 12, 6.5);
+  if (c === 1) return sun(11, 10, 6) + '<g transform="translate(9.500 10) scale(.58)">' + cloud('#e8eaf4') + '</g>';
+  if (c === 2) return sun(16.5, 7, 4.6) + '<g transform="translate(0 3)">' + cloud('#e8eaf4') + '</g>';
+  if (c === 3) return '<g transform="translate(5.500 -.5) scale(.75)">' + cloud('#9a9dbd') + '</g><g transform="translate(0 3)">' + cloud('#dfe1ee') + '</g>';
+  if (c === 45 || c === 48) return cloud('#c3c6dc') + '<path d="M5 18.500h14M7 21.500h10" stroke="#c3c6dc" stroke-width="1.500" stroke-linecap="round"/>';
+  var s = c >= 80 && c <= 86 ? sun(17, 5.5, 3.6) : '';
+  s += cloud(c >= 95 || c === 65 || c === 82 ? '#aeb1cc' : '#dfe1ee');
+  if (isSnow(c)) return s + '<g fill="#fff"><circle cx="8" cy="18.500" r="1.200"/><circle cx="12" cy="21" r="1.200"/><circle cx="16" cy="18.500" r="1.200"/></g>';
+  if (c >= 95) return s + '<path d="M13 14l-3 4.500h3.200l-2 4.500" stroke="#ffd34d" stroke-width="1.700" fill="none" stroke-linejoin="round"/><path d="M7.500 17.500l-1.200 3.500M17.500 17.500l-1.200 3.500" stroke="#6fb1ff" stroke-width="1.600" stroke-linecap="round"/>';
+  var heavy = c === 65 || c === 67 || c === 82, light = c <= 57 || c === 61 || c === 66 || c === 80;
+  (light ? [10, 15] : heavy ? [6.5, 10.2, 13.900, 17.600] : [8, 12.5, 17]).forEach(function(x){
+    s += '<path d="M'+x+' 17.500l-'+(c <= 57 ? '.7 2' : '1.500 4.500')+'" stroke="#6fb1ff" stroke-width="1.700" stroke-linecap="round"/>'; });
+  return s;
+}
+
+function load(){
+  return fetch('https://api.open-meteo.com/v1/forecast?latitude=' + C.lat + '&longitude=' + C.lon +
+    '&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day' +
+    '&hourly=temperature_2m,precipitation,weather_code,is_day&wind_speed_unit=ms&timezone=Europe%2FStockholm&forecast_days=4')
+    .then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(function(j){ data = j; fetched = Date.now(); lastError = ''; })
+    .catch(function(e){ lastError = 'Kunde inte hämta väder (' + e.message + ')'; }).then(draw);
+}
+
+function draw(){
+  var nowBox = document.getElementById('now'), box = document.getElementById('chart');
+  if (!data) { nowBox.textContent = lastError || 'Hämtar väder…'; return; }
+  var W = innerWidth, HH = innerHeight, smal = W < 720;
+  document.body.className = smal ? 'smal' : '';
+  document.body.style.fontSize = Math.max(11, Math.min(20, HH / 20, W / 28)) + 'px';
+
+  var key = new Date().toLocaleString('sv-SE', {timeZone:'Europe/Stockholm'}).slice(0,13).replace(' ', 'T') + ':00';
+  var H = data.hourly, start = H.time.indexOf(key), i;
+  if (start < 0) { nowBox.textContent = lastError || 'Prognosen är för gammal'; return; }
+  /* Open-Meteo anger regn för timmen FÖRE klockslaget. Timmen 14–15 finns alltså på raden 15:00. */
+  var hours = [];
+  for (i = start; i < start + C.timmar && i + 1 < H.time.length; i++)
+    hours.push({h: +H.time[i].slice(11,13), d: H.time[i].slice(0,10), t: H.temperature_2m[i], day: H.is_day[i],
+      r: H.precipitation[i+1] || 0, c: H.weather_code[i+1]});
+
+  /* Just nu */
+  var c = data.current, sum = 0, snow = false, next = null, n24 = Math.min(24, hours.length);
+  hours.slice(0, 24).forEach(function(x, k){
+    sum += x.r; if (x.r > 0 && isSnow(x.c)) snow = true; if (next === null && x.r >= 0.1) next = k; });
+  var ord = snow ? 'Nederbörd' : 'Regn';
+  var old = Date.now() - fetched > 5400000 ? 'Hämtat ' + new Date(fetched).toLocaleTimeString('sv-SE', {timeZone:'Europe/Stockholm', hour:'2-digit', minute:'2-digit'}) + ' · ' : '';
+  nowBox.innerHTML = '<div class="hide">' + C.ort + ' just nu</div>' +
+    '<div class="row"><svg viewBox="0 0 24 24">' + icon(c.weather_code, c.is_day) + '</svg><span class="big">' + grad(c.temperature_2m) + '</span></div>' +
+    '<div><b>' + wText(c.weather_code) + '</b><br>Känns som ' + grad(c.apparent_temperature) + ' · ' + Math.round(c.wind_speed_10m) + ' m/s</div>' +
+    '<div class="hide">' + ord + ' ' + n24 + ' h: <b>' + kom(sum) + ' mm</b><br>' +
+      (next === null ? 'Uppehåll hela perioden' : next === 0 ? ord + ' den här timmen' : 'Börjar kl. <b>' + ('0' + hours[next].h).slice(-2) + '</b>') + '</div>' +
+    '<div class="src hide">' + old + 'Väder: <a href="https://open-meteo.com" target="_blank" rel="noopener">Open-Meteo</a></div>';
+
+  /* Timmarna */
+  var w = box.clientWidth, h = box.clientHeight;
+  if (w < 50 || h < 80) return;
+  var f = Math.max(10, Math.min(18, h / 19, w / 26)), L = f * 2.1;
+  var N = Math.min(hours.length, Math.max(6, Math.floor((w - L) / (f * 2.15)))); // smal tile: färre timmar i stället för hoptryckt
+  hours = hours.slice(0, N);
+  var bw = (w - L) / N, g = '';
+  var X = function(i){ return L + (i + .5) * bw; };
+  var T = function(x, y, s, a, o){ return '<text x="'+x+'" y="'+y+'" font-size="'+f+'" text-anchor="'+(a||'middle')+'" '+(o||'')+'>'+s+'</text>'; };
+  var ic = Math.min(bw * .92, f * 2.7), iy = f * 3;
+  var t0 = iy + ic + f * 1.7, rb = h - 2, rh = Math.max(f * 3, h * .2), rt = rb - rh, t1 = rt - f * 1.9;
+  var ts = hours.map(function(x){ return x.t; }), hi = Math.max.apply(null, ts), lo = Math.min.apply(null, ts);
+  if (hi - lo < 4) { var mid = (hi + lo) / 2; hi = mid + 2; lo = mid - 2; } // små skillnader ska inte se stora ut
+  var Y = function(t){ return t0 + (hi - t) / (hi - lo) * (t1 - t0); };
+
+  /* Dagsljus, dygnsgräns, klockslag, ikoner */
+  hours.forEach(function(x, i){
+    if (x.day) g += '<rect x="'+(L+i*bw)+'" y="'+f*1.4+'" width="'+(bw+.4)+'" height="'+(rb-f*1.4)+'" fill="#fff" opacity=".06"/>';
+  });
+  var head = function(i, name){ g += T(L + i * bw + (i ? f * .4 : 0), f, name, 'start', 'font-weight="600"'); };
+  var firstDay = hours.findIndex(function(x){ return x.h === 0; });
+  if (firstDay !== 0 && (firstDay < 0 || firstDay * bw > f * 3)) head(0, 'Idag');
+  hours.forEach(function(x, i){
+    if (x.h === 0) {
+      var dn = DAG[new Date(x.d + 'T12:00:00Z').getUTCDay()];
+      if ((N - i) * bw > dn.length * f * .62) head(i, i === 0 ? 'Idag' : dn);
+      if (i) g += '<path d="M'+(L+i*bw)+' 0V'+rb+'" stroke="#fff" stroke-dasharray="3 4" stroke-opacity=".7"/>';
+    }
+    g += T(X(i), f * 2.6, i === 0 ? 'Nu' : ('0' + x.h).slice(-2), 'middle', i === 0 ? 'font-weight="600" style="fill:#fff"' : 'opacity=".85"');
+    g += '<g transform="translate('+(X(i)-ic/2)+' '+iy+') scale('+ic/24+')"><title>'+wText(x.c)+'</title>'+icon(x.c, x.day)+'</g>';
+  });
+
+  /* Temperatur */
+  g += T(0, (t0 + t1) / 2 + f * .35, '°C', 'start', 'opacity=".75"');
+  if (hi > 0 && lo < 0) g += '<path d="M'+L+' '+Y(0)+'H'+w+'" stroke="#8fc7ff" stroke-opacity=".6" stroke-dasharray="2 4"/>';
+  g += '<path d="'+hours.map(function(x, i){ return (i ? 'L' : 'M') + X(i) + ' ' + Y(x.t); }).join('')+'" fill="none" stroke="#ffb35c" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>';
+  hours.forEach(function(x, i){
+    g += '<circle cx="'+X(i)+'" cy="'+Y(x.t)+'" r="3" fill="#ffb35c" stroke="#1b1c3a" stroke-width="1.5"/>' +
+      T(X(i), Y(x.t) - f * .6, grad(x.t), 'middle', 'font-weight="600" style="fill:#fff"');
+  });
+
+  /* Regn. Skalan är minst 3 mm så att duggregn inte ser ut som skyfall. */
+  var rmax = Math.max(3, Math.max.apply(null, hours.map(function(x){ return x.r; })));
+  g += T(0, rb - f * .3, 'mm', 'start', 'opacity=".75"') + '<path d="M'+L+' '+rb+'H'+w+'" stroke="#fff" stroke-opacity=".3"/>';
+  var fr = Math.min(f, bw / 1.9);
+  hours.forEach(function(x, i){
+    if (x.r < 0.05) return;
+    var bh = Math.max(2.5, x.r / rmax * (rh - f * .2));
+    g += '<rect x="'+(X(i)-bw*.36)+'" y="'+(rb-bh)+'" width="'+bw*.72+'" height="'+bh+'" rx="'+Math.min(3, bh/2)+'" fill="'+(isSnow(x.c) ? '#dfe9ff' : '#5aa5ff')+'"/>' +
+      '<text x="'+X(i)+'" y="'+(rb-bh-f*.35)+'" font-size="'+fr+'" text-anchor="middle">'+kom(x.r)+'</text>';
+  });
+  if (!hours.some(function(x){ return x.r >= 0.05; })) g += T(L + (w - L) / 2, rb - f * .8, 'Inget regn', 'middle', 'opacity=".75"');
+  box.innerHTML = '<svg width="'+w+'" height="'+h+'" role="img" aria-label="Väder timme för timme">' + g + '</svg>';
+}
+
+load();
+setInterval(draw, 60000);
+setInterval(load, 900000);
+addEventListener('resize', draw);
+</script>
+</body>
+</html>
